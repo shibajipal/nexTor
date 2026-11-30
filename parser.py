@@ -27,7 +27,7 @@ def calculate_info_hash(content):
 
 
 def parse_magnet_link(magnet_link):
-    info_hash = magnet_link[20:60]
+    info_hash = magnet_link[20:60].lower()
     parts = magnet_link.split("&tr=")
     trackers = [unquote(t.split("&")[0]) for t in parts[1:]]
     return (info_hash, trackers)
