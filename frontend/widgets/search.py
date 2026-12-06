@@ -46,6 +46,11 @@ class TorrentSelected(Message):
 class ResultRow(Static):
     """One row in the results list.  Alternates dark/light background."""
 
+    class Selected(Message):
+        def __init__(self, index: int) -> None:
+            super().__init__()
+            self.index = index
+
     class DoubleClicked(Message):
         def __init__(self, result: SearchResult) -> None:
             super().__init__()
@@ -68,9 +73,12 @@ class ResultRow(Static):
         self.styles.padding = (0, 1)
         self.styles.width = "100%"
         self.styles.height = 3
+        self.styles.margin = (0, 1)
 
     def on_click(self, event) -> None:
         """Detect double-click via Textual's built-in event."""
+        self.post_message(self.Selected(self._index))
+
         # Textual doesn't expose double-click natively on Static, so
         # we track it ourselves with a small timer.
         import time
@@ -89,6 +97,8 @@ class ResultRow(Static):
 
 class SearchWidget(Static):
     """Hosts the three input modes and the results list."""
+
+    can_focus = True
 
     DEFAULT_CSS = """
     SearchWidget {
@@ -118,7 +128,7 @@ class SearchWidget(Static):
     #search-tabs .tab-inactive {
         background: #2E3A1F;
         color: #A0A880;
-        border: tall #3A4A28;
+        border: tall #4A5A30;
     }
 
     #input-area {
@@ -139,6 +149,15 @@ class SearchWidget(Static):
         height: 1fr;
         width: 100%;
         padding: 0;
+        scrollbar-size: 0 0;
+    }
+
+    .result-selected-dark {
+        border: solid #A0A880;
+    }
+
+    .result-selected-light {
+        border: solid #1E2714;
     }
 
     #status-bar {
@@ -153,17 +172,20 @@ class SearchWidget(Static):
 
     BINDINGS = [
         Binding("escape", "clear_results", "Clear", show=False),
+        Binding("up", "select_previous_result", "Previous result", show=False),
+        Binding("down", "select_next_result", "Next result", show=False),
     ]
 
     def __init__(self) -> None:
         super().__init__()
         self._current_tab = "search"  # "search" | "file" | "magnet"
+        self._selected_result_index = 0
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="search-tabs"):
-            yield Button("🔍 Search", id="tab-search", classes="tab-active")
-            yield Button("📁 Open File", id="tab-file", classes="tab-inactive")
-            yield Button("🧲 Magnet Link", id="tab-magnet", classes="tab-inactive")
+            yield Button("Search", id="tab-search", classes="tab-active")
+            yield Button("Open File", id="tab-file", classes="tab-inactive")
+            yield Button("Magnet Link", id="tab-magnet", classes="tab-inactive")
 
         with Horizontal(id="input-area"):
             yield Input(
@@ -242,6 +264,9 @@ class SearchWidget(Static):
             for i, r in enumerate(results):
                 row = ResultRow(r, i)
                 results_area.mount(row)
+            self._selected_result_index = 0
+            self.call_after_refresh(self._update_selected_result)
+            self.focus()
 
         self.app.call_from_thread(_mount_rows)
         self.app.call_from_thread(
@@ -250,6 +275,40 @@ class SearchWidget(Static):
         )
 
     # ── Double-click handler → download .torrent into RAM ─────────────────
+
+    def on_result_row_selected(self, event: ResultRow.Selected) -> None:
+        self._selected_result_index = event.index
+        self._update_selected_result()
+        self.focus()
+
+    def _update_selected_result(self) -> None:
+        rows = list(self.query(ResultRow))
+        if not rows:
+            return
+
+        self._selected_result_index = max(
+            0, min(self._selected_result_index, len(rows) - 1)
+        )
+        for index, row in enumerate(rows):
+            is_selected = index == self._selected_result_index
+            row.set_class(is_selected and index % 2 == 0, "result-selected-dark")
+            row.set_class(is_selected and index % 2 == 1, "result-selected-light")
+
+        results_area = self.query_one("#results-area", VerticalScroll)
+        results_area.scroll_to_widget(rows[self._selected_result_index], animate=False)
+
+    def action_select_previous_result(self) -> None:
+        self._selected_result_index = max(0, self._selected_result_index - 1)
+        self._update_selected_result()
+
+    def action_select_next_result(self) -> None:
+        rows = list(self.query(ResultRow))
+        if not rows:
+            return
+        self._selected_result_index = min(
+            len(rows) - 1, self._selected_result_index + 1
+        )
+        self._update_selected_result()
 
     def on_result_row_double_clicked(self, event: ResultRow.DoubleClicked) -> None:
         self._download_torrent(event.result)

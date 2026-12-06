@@ -15,7 +15,7 @@ class LogoWidget(Static):
         height: 100%;
         content-align: center middle;
         text-align: center;
-        color: #FFFFFF;
+        color: #d5d8cd;
         text-style: none;
     }
     """
