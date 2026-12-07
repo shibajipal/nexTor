@@ -385,7 +385,7 @@ class StatsWidget(Static):
             peer_list.sort(key=lambda x: x[2], reverse=True)
             for host, idx, pct_p in peer_list[:5]:
                 h = host[:21] if len(host) > 21 else host
-                lines.append(f"[#FFFFFF]    {h:<21}[/] [#A0A880]|[/] [#FFFFFF]Piece {idx:>4} ({pct_p:>5.1f}%)[/]")
+                lines.append(f"[#FFFFFF] {h:<21}[/][#A0A880]|[/][#FFFFFF]Piece {idx:>4} ({pct_p:>5.1f}%)[/]")
             lines.append("")
 
         # Active peers uploading to
@@ -399,7 +399,7 @@ class StatsWidget(Static):
             ul_list.sort(key=lambda x: x[2], reverse=True)
             for host, idx, _, ul_s in ul_list[:5]:
                 h = host[:21] if len(host) > 21 else host
-                lines.append(f"[#FFFFFF]    {h:<21}[/] [#A0A880]|[/] [#FFFFFF]Piece {idx:>4} ({ul_s})[/]")
+                lines.append(f"[#FFFFFF] {h:<21}[/][#A0A880]|[/][#FFFFFF]Piece {idx:>4} ({ul_s})[/]")
             lines.append("")
 
         # Completion message

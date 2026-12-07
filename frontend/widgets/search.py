@@ -174,12 +174,15 @@ class SearchWidget(Static):
         Binding("escape", "clear_results", "Clear", show=False),
         Binding("up", "select_previous_result", "Previous result", show=False),
         Binding("down", "select_next_result", "Next result", show=False),
+        Binding("enter", "open_selected_result", "Open selected result", show=False),
     ]
 
     def __init__(self) -> None:
         super().__init__()
         self._current_tab = "search"  # "search" | "file" | "magnet"
         self._selected_result_index = 0
+        self._last_enter_at = 0.0
+        self._last_enter_index: int | None = None
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="search-tabs"):
@@ -265,19 +268,23 @@ class SearchWidget(Static):
                 row = ResultRow(r, i)
                 results_area.mount(row)
             self._selected_result_index = 0
+            self._last_enter_at = 0.0
+            self._last_enter_index = None
             self.call_after_refresh(self._update_selected_result)
             self.focus()
 
         self.app.call_from_thread(_mount_rows)
         self.app.call_from_thread(
             status.update,
-            f"Found {len(results)} result(s). Double-click to load torrent info.",
+            f"Found {len(results)} result(s). Double-click or press Enter twice to load torrent info.",
         )
 
     # ── Double-click handler → download .torrent into RAM ─────────────────
 
     def on_result_row_selected(self, event: ResultRow.Selected) -> None:
         self._selected_result_index = event.index
+        self._last_enter_at = 0.0
+        self._last_enter_index = None
         self._update_selected_result()
         self.focus()
 
@@ -298,17 +305,42 @@ class SearchWidget(Static):
         results_area.scroll_to_widget(rows[self._selected_result_index], animate=False)
 
     def action_select_previous_result(self) -> None:
-        self._selected_result_index = max(0, self._selected_result_index - 1)
+        next_index = max(0, self._selected_result_index - 1)
+        if next_index != self._selected_result_index:
+            self._last_enter_at = 0.0
+            self._last_enter_index = None
+        self._selected_result_index = next_index
         self._update_selected_result()
 
     def action_select_next_result(self) -> None:
         rows = list(self.query(ResultRow))
         if not rows:
             return
-        self._selected_result_index = min(
-            len(rows) - 1, self._selected_result_index + 1
-        )
+        next_index = min(len(rows) - 1, self._selected_result_index + 1)
+        if next_index != self._selected_result_index:
+            self._last_enter_at = 0.0
+            self._last_enter_index = None
+        self._selected_result_index = next_index
         self._update_selected_result()
+
+    def action_open_selected_result(self) -> None:
+        rows = list(self.query(ResultRow))
+        if not rows:
+            return
+
+        import time
+
+        now = time.monotonic()
+        if (
+            self._last_enter_index == self._selected_result_index
+            and now - self._last_enter_at < 0.4
+        ):
+            self._last_enter_at = 0.0
+            self._last_enter_index = None
+            self._download_torrent(rows[self._selected_result_index].result)
+        else:
+            self._last_enter_at = now
+            self._last_enter_index = self._selected_result_index
 
     def on_result_row_double_clicked(self, event: ResultRow.DoubleClicked) -> None:
         self._download_torrent(event.result)
@@ -351,4 +383,6 @@ class SearchWidget(Static):
     def action_clear_results(self) -> None:
         results_area = self.query_one("#results-area", VerticalScroll)
         results_area.remove_children()
+        self._last_enter_at = 0.0
+        self._last_enter_index = None
         self.query_one("#status-bar", Static).update("")

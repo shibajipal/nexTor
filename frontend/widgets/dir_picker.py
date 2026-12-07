@@ -24,6 +24,12 @@ def _get_root_path() -> str:
     return "/"
 
 
+def _get_windows_drives() -> list[str]:
+    if sys.platform != "win32":
+        return []
+    return [f"{letter}:\\" for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{letter}:\\")]
+
+
 class DirOnlyTree(DirectoryTree):
     """A DirectoryTree that only shows directories (no files)."""
 
@@ -63,6 +69,18 @@ class DirectoryPickerScreen(ModalScreen[str | None]):
         color: #A0A880;
         border: tall #4A5A30;
         margin-bottom: 1;
+    }
+
+    #drive-list {
+        width: 100%;
+        height: 3;
+    }
+
+    #drive-list Button {
+        min-width: 8;
+        height: 3;
+        margin-right: 1;
+        text-style: none;
     }
 
     #dir-path-input {
@@ -113,10 +131,15 @@ class DirectoryPickerScreen(ModalScreen[str | None]):
     def __init__(self, start_path: str | None = None) -> None:
         super().__init__()
         self._start = start_path or _get_root_path()
+        self._drives = _get_windows_drives()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dir-picker-dialog"):
             yield Static("📂  Choose Download Directory", id="dir-picker-title")
+            if self._drives:
+                with Horizontal(id="drive-list"):
+                    for drive in self._drives:
+                        yield Button(drive[:2], id=f"drive-{drive[0].lower()}")
             yield DirOnlyTree(self._start, id="dir-tree")
             yield Input(value=self._start, placeholder="Directory path...", id="dir-path-input")
             with Horizontal(id="dir-picker-buttons"):
@@ -127,7 +150,15 @@ class DirectoryPickerScreen(ModalScreen[str | None]):
         """When the user clicks on a directory in the tree, update the input."""
         self.query_one("#dir-path-input", Input).value = str(event.path)
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id and event.button.id.startswith("drive-"):
+            drive = event.button.id.removeprefix("drive-").upper() + ":\\"
+            self._start = drive
+            tree = self.query_one("#dir-tree", DirOnlyTree)
+            await tree.remove()
+            await self.mount(DirOnlyTree(drive, id="dir-tree"), before="#dir-path-input")
+            self.query_one("#dir-path-input", Input).value = drive
+            return
         if event.button.id == "btn-select":
             path = self.query_one("#dir-path-input", Input).value.strip()
             if path:
