@@ -290,7 +290,7 @@ class SearchWidget(Static):
         self.app.call_from_thread(status.update, "Fetching metadata from magnet link ...")
 
         try:
-            _, trackers, info, peer_count = fetch_magnet_metadata(magnet_link)
+            _, trackers, info, initial_peers = fetch_magnet_metadata(magnet_link)
             torrent_name = info.get(b"name", b"").decode("utf-8", "replace")
             title = torrent_name or "Magnet download"
             tracker_bytes = [tracker.encode("utf-8") for tracker in trackers]
@@ -298,6 +298,7 @@ class SearchWidget(Static):
                 b"info": info,
                 b"announce": tracker_bytes[0],
                 b"announce-list": [[tracker] for tracker in tracker_bytes],
+                b"initial_peers": initial_peers,
             }
         except Exception as exc:
             self.app.call_from_thread(status.update, f"Magnet error: {exc}")
@@ -305,7 +306,7 @@ class SearchWidget(Static):
 
         self.app.call_from_thread(
             status.update,
-            f"Found {peer_count} peer(s). Showing stats for \"{title}\".",
+            f"Found {len(initial_peers)} peer(s). Showing stats for \"{title}\".",
         )
         self.app.call_from_thread(
             self.post_message, TorrentSelected(torrent_data, title)

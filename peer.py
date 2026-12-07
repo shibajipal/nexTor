@@ -9,45 +9,247 @@ import bencodepy
 import requests
 import socket
 import threading
+import ipaddress
+from concurrent.futures import ThreadPoolExecutor
 
-def find_udp_peers(tracker, info_hash, peer_id = "a"*20, port=6881, uploaded=0, downloaded=0, left=2**31-1):
-    parsed = urlparse(tracker)
-    HOST = parsed.hostname
-    
-    PORT = parsed.port or 6969
-    
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(5)
-    
-    transaction_id = random.randint(0, 2**32-1)
-    connect_request = struct.pack(">QII", 0x41727101980, 0, transaction_id)
-    sock.sendto(connect_request, (HOST, PORT))
-    response = sock.recv(16)
-    action, response_transaction_id, connection_id = struct.unpack(">IIQ", response)
-    
-    
-    transaction_id = random.randint(0, 2**32 - 1)
-    announce_request = struct.pack(">QII", connection_id, 1, transaction_id)
-    
-    announce_request += info_hash
-    announce_request += peer_id.encode()
-    announce_request += struct.pack(">QQQ", downloaded, left, uploaded)
-    announce_request += struct.pack(">IIIiH", 0, 0, random.randint(0, 2**32 - 1), -1, port)
-    sock.sendto(announce_request, (HOST, PORT))
-    response = sock.recv(4096)
-    sock.close()
-    
-    action, resp_tid, interval, leechers, seeders = struct.unpack(">IIIII", response[:20])
-    # print(f"tracker: {tracker}, leechers: {leechers}, seeders: {seeders}")
-    
-    peer_data = response[20:]
+_NAT64_NETS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+)
+
+
+def _is_ipv4_mapped_or_nat64(addr_str):
+    try:
+        ip_obj = ipaddress.ip_address(addr_str)
+    except ValueError:
+        return False
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        return True
+    if ip_obj.ipv4_mapped is not None:
+        return True
+    return any(ip_obj in net for net in _NAT64_NETS)
+
+
+def _udp_exchange(sock, packet, expected_action, expected_tid, min_len, bufsize=4096, retries=2):
+    for attempt in range(retries + 1):
+        sock.send(packet)
+        ignored_packets = 0
+        while True:
+            try:
+                resp = sock.recv(bufsize)
+            except socket.timeout:
+                if attempt < retries:
+                    break  # retransmit
+                raise
+            if len(resp) < 8:
+                ignored_packets += 1
+                if ignored_packets >= 10:
+                    break
+                continue
+            action, resp_tid = struct.unpack(">II", resp[:8])
+            if resp_tid != expected_tid:
+                ignored_packets += 1
+                if ignored_packets >= 10:
+                    break
+                continue  # stale/unrelated packet
+            if action == 3:
+                err_msg = resp[8:].decode("utf-8", errors="replace")
+                raise RuntimeError(f"UDP tracker error: {err_msg}")
+            if action != expected_action or len(resp) < min_len:
+                ignored_packets += 1
+                if ignored_packets >= 10:
+                    break
+                continue
+            return resp
+    raise TimeoutError("UDP tracker timed out")
+
+
+def _parse_udp_peers(family, sockaddr, peer_data, leechers, seeders):
+    if not peer_data:
+        return []
+
+    if family == socket.AF_INET or _is_ipv4_mapped_or_nat64(sockaddr[0]):
+        stride, ip_len = 6, 4
+    elif len(peer_data) % 18 != 0 and len(peer_data) % 6 == 0:
+        stride, ip_len = 6, 4
+    elif len(peer_data) % 18 == 0:
+        total_reported = leechers + seeders
+        if total_reported > 0 and (len(peer_data) // 6) > total_reported >= (len(peer_data) // 18):
+            stride, ip_len = 18, 16
+        else:
+            chunk_count = len(peer_data) // 18
+            valid_v6 = 0
+            for i in range(0, len(peer_data), 18):
+                raw_ip = peer_data[i : i + 16]
+                ip_obj = ipaddress.IPv6Address(raw_ip)
+                if (raw_ip[0] & 0xE0) == 0x20 or ip_obj.ipv4_mapped is not None:
+                    valid_v6 += 1
+            if valid_v6 * 10 >= chunk_count * 7:
+                stride, ip_len = 18, 16
+            else:
+                stride, ip_len = 6, 4
+    else:
+        stride, ip_len = 6, 4
+
+    usable_len = len(peer_data) - (len(peer_data) % stride)
     all_peers = []
-    for i in range(0, len(peer_data), 6):
-        ip = ".".join(str(b) for b in peer_data[i:i+4])
+    for i in range(0, usable_len, stride):
+        ip_obj = ipaddress.ip_address(peer_data[i : i + ip_len])
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        peer_port = struct.unpack(">H", peer_data[i + ip_len : i + stride])[0]
+        if peer_port == 0:
+            continue
+        if isinstance(ip_obj, ipaddress.IPv6Address):
+            all_peers.append(f"[{ip_obj}]:{peer_port}")
+        else:
+            all_peers.append(f"{ip_obj}:{peer_port}")
+    return all_peers
+
+
+def _query_udp_family(candidates, info_hash, peer_id_bytes, port, uploaded, downloaded, left, event):
+    last_err = None
+    for family, socktype, proto, sockaddr in candidates[:2]:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(2.5)
+            sock.connect(sockaddr)  # pins remote IP/port and filters incoming packets
+
+            # 1. Connect
+            tid = random.randint(0, 2**32 - 1)
+            connect_req = struct.pack(">QII", 0x41727101980, 0, tid)
+            connect_resp = _udp_exchange(sock, connect_req, expected_action=0, expected_tid=tid, min_len=16)
+            _, _, connection_id = struct.unpack(">IIQ", connect_resp[:16])
+
+            # 2. Announce
+            tid = random.randint(0, 2**32 - 1)
+            key = random.randint(0, 2**32 - 1)
+            announce_req = (
+                struct.pack(">QII", connection_id, 1, tid)
+                + info_hash
+                + peer_id_bytes
+                + struct.pack(">QQQ", downloaded, left, uploaded)
+                + struct.pack(">IIIiH", event, 0, key, -1, port)
+            )
+            announce_resp = _udp_exchange(
+                sock, announce_req, expected_action=1, expected_tid=tid, min_len=20, bufsize=65535
+            )
+
+            _, _, interval, leechers, seeders = struct.unpack(">IIIII", announce_resp[:20])
+            peer_data = announce_resp[20:]
+            return _parse_udp_peers(family, sockaddr, peer_data, leechers, seeders), None
+        except Exception as exc:
+            last_err = exc
+        finally:
+            sock.close()
+    return [], last_err
+
+
+def parse_peer_address(peer_address):
+    if peer_address.startswith("["):
+        host, port_str = peer_address[1:].split("]:", 1)
+        return host, int(port_str)
+    host, port_str = peer_address.rsplit(":", 1)
+    return host, int(port_str)
+
+# def find_udp_peers(tracker, info_hash, peer_id = "a"*20, port=6881, uploaded=0, downloaded=0, left=2**31-1):
+#     parsed = urlparse(tracker)
+#     HOST = parsed.hostname
+    
+#     PORT = parsed.port or 6969
+    
+#     if not HOST:
+#         raise ValueError(f"Invalid UDP tracker URL: {tracker}")
+    
+#     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+#     sock.settimeout(5)
+    
+#     transaction_id = random.randint(0, 2**32-1)
+#     connect_request = struct.pack(">QII", 0x41727101980, 0, transaction_id)
+#     sock.sendto(connect_request, (HOST, PORT))
+#     response = sock.recv(16)
+#     action, response_transaction_id, connection_id = struct.unpack(">IIQ", response)
+    
+    
+#     transaction_id = random.randint(0, 2**32 - 1)
+#     announce_request = struct.pack(">QII", connection_id, 1, transaction_id)
+    
+#     announce_request += info_hash
+#     announce_request += peer_id.encode()
+#     announce_request += struct.pack(">QQQ", downloaded, left, uploaded)
+#     announce_request += struct.pack(">IIIiH", 0, 0, random.randint(0, 2**32 - 1), -1, port)
+#     sock.sendto(announce_request, (HOST, PORT))
+#     response = sock.recv(4096)
+#     sock.close()
+    
+#     action, resp_tid, interval, leechers, seeders = struct.unpack(">IIIII", response[:20])
+#     # print(f"tracker: {tracker}, leechers: {leechers}, seeders: {seeders}")
+    
+#     peer_data = response[20:]
+#     all_peers = []
+#     for i in range(0, len(peer_data), 6):
+#         ip = ".".join(str(b) for b in peer_data[i:i+4])
         
-        port = struct.unpack(">H", peer_data[i+4:i+6])[0]
-        all_peers.append(f"{ip}:{port}")
-    # print(all_peers)
+#         port = struct.unpack(">H", peer_data[i+4:i+6])[0]
+#         all_peers.append(f"{ip}:{port}")
+#     # print(all_peers)
+#     return all_peers
+
+def find_udp_peers(tracker, info_hash, peer_id="-NT0001-123456789012", port=6881,
+                   uploaded=0, downloaded=0, left=2**31 - 1, event=2):
+    tracker_str = (tracker.decode() if isinstance(tracker, bytes) else tracker).strip()
+    parsed = urlparse(tracker_str)
+    HOST = parsed.hostname
+    PORT = parsed.port or 6969
+    if not HOST:
+        raise ValueError(f"Invalid UDP tracker URL: {tracker_str}")
+
+    peer_id_bytes = peer_id if isinstance(peer_id, bytes) else peer_id.encode()
+    if len(info_hash) != 20 or len(peer_id_bytes) != 20:
+        raise ValueError("info_hash and peer_id must be 20 bytes")
+
+    addr_infos = socket.getaddrinfo(HOST, PORT, socket.AF_UNSPEC, socket.SOCK_DGRAM)
+    seen_addrs = set()
+    ipv4_addrs = []
+    ipv6_addrs = []
+    for family, socktype, proto, _, sockaddr in addr_infos:
+        key = (family, sockaddr[:2])
+        if key in seen_addrs:
+            continue
+        seen_addrs.add(key)
+        if family == socket.AF_INET:
+            ipv4_addrs.append((family, socktype, proto, sockaddr))
+        elif family == socket.AF_INET6:
+            ipv6_addrs.append((family, socktype, proto, sockaddr))
+
+    family_groups = [group for group in (ipv4_addrs, ipv6_addrs) if group]
+    if not family_groups:
+        return []
+
+    args = (info_hash, peer_id_bytes, port, uploaded, downloaded, left, event)
+    if len(family_groups) == 1:
+        results = [_query_udp_family(family_groups[0], *args)]
+    else:
+        with ThreadPoolExecutor(max_workers=len(family_groups)) as executor:
+            futures = [executor.submit(_query_udp_family, group, *args) for group in family_groups]
+            results = [future.result() for future in futures]
+
+    all_peers = []
+    seen_peers = set()
+    any_success = False
+    last_err = None
+    for peers, err in results:
+        if err is None:
+            any_success = True
+            for peer in peers:
+                if peer not in seen_peers:
+                    seen_peers.add(peer)
+                    all_peers.append(peer)
+        else:
+            last_err = err
+
+    if not any_success and last_err is not None:
+        raise last_err
     return all_peers
 
 def read_exactly(sock, n):
@@ -137,8 +339,8 @@ def find_peers(tracker,
     return all_peers
 
 def find_peers_auto(tracker, info_hash, **kwargs):
-    tracker_str = tracker.decode() if isinstance(tracker, bytes) else tracker
-    if tracker_str.startswith("udp://"):
+    tracker_str = (tracker.decode() if isinstance(tracker, bytes) else tracker).strip()
+    if tracker_str.lower().startswith("udp://"):
         return find_udp_peers(tracker_str, info_hash, **kwargs)
     else:
         return find_peers(tracker, info_hash, **kwargs)

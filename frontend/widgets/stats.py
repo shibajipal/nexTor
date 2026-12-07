@@ -227,6 +227,7 @@ class StatsWidget(Static):
         self._manager = DownloadManager(
             storage, info_hash, trackers, piece_count,
             piece_length, total_length, torrent_name,
+            initial_peers=self._torrent_data.get(b"initial_peers", []),
             pieces_hash=pieces_hash,
         )
 
