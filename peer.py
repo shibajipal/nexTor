@@ -112,7 +112,7 @@ def find_peers(tracker,
                "left": left,
                "compact": compact}
     
-    r = requests.get(tracker, params=payload)
+    r = requests.get(tracker, params=payload, timeout=5)
     
     data = bencodepy.decode(r.content)
     # print("data", data)

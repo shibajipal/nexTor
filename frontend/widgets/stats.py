@@ -130,9 +130,9 @@ class StatsWidget(Static):
         name = info.get(b"name", b"Unknown").decode("utf-8", "replace")
         raw_created = torrent_data.get(b"created by", b"")
         if isinstance(raw_created, bytes):
-            created_by = raw_created.decode("utf-8", "replace") or "N/A"
+            created_by = raw_created.decode("utf-8", "replace").strip()
         else:
-            created_by = str(raw_created) or "N/A"
+            created_by = str(raw_created).strip()
 
         piece_length = info.get(b"piece length", 0)
         pieces_blob = info.get(b"pieces", b"")
@@ -143,12 +143,13 @@ class StatsWidget(Static):
         lines = []
         rows = [
             ("TORRENT NAME", name),
-            ("CREATED BY", created_by),
             ("FILE COUNT", str(file_count)),
             ("TOTAL SIZE", _fmt_size(total_length)),
             ("PIECES", f"{piece_count:,}"),
             ("PIECE LENGTH", _fmt_size(piece_length)),
         ]
+        if created_by:
+            rows.insert(1, ("CREATED BY", created_by))
         for label, value in rows:
             lines.append(f"[#A0A880]  {label}[/]")
             lines.append(f"[#FFFFFF]    {value}[/]")

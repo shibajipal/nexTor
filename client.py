@@ -25,6 +25,92 @@ def format_size(n):
     else:
         return f"{n / 1024:.0f} KB"
 
+
+def fetch_magnet_metadata(magnet_link):
+    """Fetch and decode the torrent metadata advertised by a magnet link."""
+    info_hash_hex, trackers = parse_magnet_link(magnet_link)
+    trackers = [tracker for tracker in trackers if tracker]
+    if len(info_hash_hex) != 40:
+        raise ValueError("Magnet link must contain a 40-character BitTorrent info hash")
+
+    try:
+        info_hash = bytes.fromhex(info_hash_hex)
+    except ValueError as exc:
+        raise ValueError("Magnet link contains an invalid BitTorrent info hash") from exc
+
+    if not trackers:
+        raise ValueError("Magnet link does not include any trackers")
+
+    all_peers = set()
+    info = None
+    for tracker in trackers:
+        try:
+            all_peers.update(find_peers_auto(tracker=tracker, info_hash=info_hash, left=10))
+        except Exception:
+            continue
+
+        for address in all_peers:
+            peer = None
+            try:
+                host, port = address.rsplit(":", 1)
+                peer = socket.create_connection((host, int(port)), timeout=5)
+                peer.settimeout(5)
+                tcp_handshake(sock=peer, info_hash=info_hash, type="magnet")
+                metadata_id, metadata_size = extension_handshake(peer)
+                if metadata_size <= 0:
+                    continue
+
+                piece_count = math.ceil(metadata_size / 16384)
+                metadata_pieces = [None] * piece_count
+                for piece in range(piece_count):
+                    request_payload = bencodepy.encode(
+                        {b"msg_type": 0, b"piece": piece}
+                    )
+                    request = (
+                        (len(request_payload) + 2).to_bytes(4, "big")
+                        + (20).to_bytes(1, "big")
+                        + int(metadata_id).to_bytes(1, "big")
+                        + request_payload
+                    )
+                    peer.sendall(request)
+
+                    while True:
+                        message_length = int.from_bytes(read_exactly(peer, 4), "big")
+                        message_body = read_exactly(peer, message_length)
+                        if len(message_body) < 2 or message_body[0] != 20:
+                            continue
+                        payload = message_body[2:]
+                        response = bencodepy.decode(payload)
+                        payload_offset = len(bencodepy.encode(response))
+                        if response.get(b"msg_type") == 2:
+                            raise ConnectionError("Peer rejected the metadata request")
+                        if response.get(b"msg_type") == 1 and response.get(b"piece") == piece:
+                            metadata_pieces[piece] = payload[payload_offset:]
+                            break
+
+                if any(piece_data is None for piece_data in metadata_pieces):
+                    continue
+                raw_info = b"".join(metadata_pieces)[:metadata_size]
+                info = bencodepy.decode(raw_info)
+                if not isinstance(info, dict):
+                    raise ValueError("Peer returned invalid torrent metadata")
+                break
+            except Exception:
+                continue
+            finally:
+                if peer is not None:
+                    peer.close()
+
+        if info is not None:
+            break
+
+    if not all_peers:
+        raise ConnectionError("No peers found for the magnet link")
+    if info is None:
+        raise ConnectionError("Could not fetch torrent metadata from any peer")
+    return info_hash, trackers, info, len(all_peers)
+
+
 class ProgressTracker:
     
 
@@ -613,87 +699,10 @@ async def main():
     elif command == "magnet_download":
         download_path = sys.argv[2]
         magnet_link = sys.argv[3]
-        info_hash, trackers = parse_magnet_link(magnet_link)
-        info_hash = bytes.fromhex(info_hash)
-        
-        all_peers = set()
-        fetched_metadata = False
-        info = None
-        for t in trackers:
-            try:
-                peers = find_peers_auto(tracker=t,
-                                        info_hash=info_hash,
-                                        left=10)
-                all_peers.update(peers)
-                if fetched_metadata:
-                    break
-                for p_addr in all_peers:
-                    try:
-                        HOST, PORT = p_addr.split(":")
-                        peer = socket.create_connection((HOST, int(PORT)), timeout=5)
-                        tcp_handshake(sock=peer,
-                                    info_hash=info_hash,
-                                    type="magnet")
-                        peer_metadata_id, metadata_size = extension_handshake(peer)
+        info_hash, trackers, info, peer_count = fetch_magnet_metadata(magnet_link)
+        print("successfully fetched metadata")
+        print(f"found {peer_count} unique peers from {len(trackers)} trackers")
 
-                        if metadata_size <= 0:
-                            peer.close()
-                            continue
-
-                        
-                        metadata_piece_count = math.ceil(metadata_size / 16384)
-                        metadata_pieces = [None] * metadata_piece_count
-
-                        for piece in range(metadata_piece_count):
-                            request_payload = bencodepy.encode({b"msg_type": 0, b"piece": piece})
-
-                            request_msg = (
-                                (len(request_payload) + 2).to_bytes(4, "big") +
-                                (20).to_bytes(1, "big") +
-                                int(peer_metadata_id).to_bytes(1, "big") +
-                                request_payload
-                            )
-                            peer.send(request_msg)
-
-                            while True:
-                                length_prefix = read_exactly(peer, 4)
-                                message_length = int.from_bytes(length_prefix, "big")
-                                message_body = read_exactly(peer, message_length)
-                                if message_body[0] == 20:
-                                    payload = message_body[2:]
-                                    response_dict = bencodepy.decode(payload)
-                                    dict_len = len(bencodepy.encode(response_dict))
-
-                                    if response_dict[b"msg_type"] == 2:
-                                        raise Exception("rejected")
-
-                                    if response_dict[b"msg_type"] == 1:
-                                        raw_piece = payload[dict_len:]
-                                        metadata_pieces[piece] = raw_piece
-                                        break
-
-                        peer.close()
-                        full_metadata = b"".join(metadata_pieces)
-                        info = bencodepy.decode(full_metadata)
-                        print("successfully fetched metadata")
-                        fetched_metadata = True
-                        break
-                    except Exception:
-                        continue
-            except Exception:
-                pass
-
-        if not all_peers:
-            raise Exception("no peers found")
-
-        print(f"found {len(all_peers)} unique peers from {len(trackers)} trackers")
-
-        
-
-        if not info:
-            raise Exception("couldnt fetch metdata")
-        
-            
         length = info[b"piece length"]
         files, total_length = parse_file_info(info)
 

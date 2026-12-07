@@ -23,6 +23,7 @@ from scrapers.scrape_fitgirl import (
     SearchResult,
 )
 from parser import parse_file_info
+from client import fetch_magnet_metadata
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -241,6 +242,10 @@ class SearchWidget(Static):
             query = event.value.strip()
             if query:
                 self._run_search(query)
+        elif self._current_tab == "magnet":
+            magnet_link = event.value.strip()
+            if magnet_link:
+                self._run_magnet_metadata(magnet_link)
 
     # ── Search (runs in a worker thread) ──────────────────────────────────
 
@@ -277,6 +282,33 @@ class SearchWidget(Static):
         self.app.call_from_thread(
             status.update,
             f"Found {len(results)} result(s). Double-click or press Enter twice to load torrent info.",
+        )
+
+    @work(thread=True, exclusive=True, group="magnet-metadata")
+    def _run_magnet_metadata(self, magnet_link: str) -> None:
+        status = self.query_one("#status-bar", Static)
+        self.app.call_from_thread(status.update, "Fetching metadata from magnet link ...")
+
+        try:
+            _, trackers, info, peer_count = fetch_magnet_metadata(magnet_link)
+            torrent_name = info.get(b"name", b"").decode("utf-8", "replace")
+            title = torrent_name or "Magnet download"
+            tracker_bytes = [tracker.encode("utf-8") for tracker in trackers]
+            torrent_data = {
+                b"info": info,
+                b"announce": tracker_bytes[0],
+                b"announce-list": [[tracker] for tracker in tracker_bytes],
+            }
+        except Exception as exc:
+            self.app.call_from_thread(status.update, f"Magnet error: {exc}")
+            return
+
+        self.app.call_from_thread(
+            status.update,
+            f"Found {peer_count} peer(s). Showing stats for \"{title}\".",
+        )
+        self.app.call_from_thread(
+            self.post_message, TorrentSelected(torrent_data, title)
         )
 
     # ── Double-click handler → download .torrent into RAM ─────────────────
