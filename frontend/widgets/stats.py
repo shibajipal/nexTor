@@ -119,12 +119,14 @@ class StatsWidget(Static):
 
     # ── Show initial torrent info (before download) ──────────────────────
 
-    def show_torrent_info(self, torrent_data: dict, title: str) -> None:
+    async def show_torrent_info(self, torrent_data: dict, title: str) -> None:
         """Populate the panel with parsed torrent metadata."""
         self._torrent_data = torrent_data
         self._title = title
         self._download_active = False
         self._download_done = False
+        self._progress = None
+        self._manager = None
         info = torrent_data.get(b"info", {})
 
         name = info.get(b"name", b"Unknown").decode("utf-8", "replace")
@@ -158,15 +160,14 @@ class StatsWidget(Static):
         markup = "\n".join(lines)
 
         # Swap UI
-        self._clear_all()
+        await self._clear_all()
 
         info_static = Static(markup, id="stats-scroll")
         info_static.styles.width = "100%"
         info_static.styles.height = "auto"
         info_static.styles.padding = (1, 0)
 
-        self.mount(info_static)
-        self.mount(Button("⬇  Download Now", id="download-btn"))
+        await self.mount(info_static, Button("⬇  Download Now", id="download-btn"))
 
     # ── Button handler → open directory picker ───────────────────────────
 
@@ -174,11 +175,12 @@ class StatsWidget(Static):
         if event.button.id == "download-btn" and not self._download_active:
             self._open_dir_picker()
 
-    def _open_dir_picker(self) -> None:
+    @work()
+    async def _open_dir_picker(self) -> None:
         from .dir_picker import DirectoryPickerScreen
-        self.app.push_screen(DirectoryPickerScreen(), callback=self._on_dir_chosen)
-
-    def _on_dir_chosen(self, chosen_dir: str | None) -> None:
+        chosen_dir = await self.app.push_screen(
+            DirectoryPickerScreen(), wait_for_dismiss=True
+        )
         if chosen_dir is None:
             return
         if not os.path.isdir(chosen_dir):
@@ -187,11 +189,11 @@ class StatsWidget(Static):
             except OSError:
                 return
 
-        self._start_download(chosen_dir)
+        await self._start_download(chosen_dir)
 
     # ── Download orchestration ───────────────────────────────────────────
 
-    def _start_download(self, download_dir: str) -> None:
+    async def _start_download(self, download_dir: str) -> None:
         """Set up the DownloadManager and switch stats to live-progress view."""
         if self._torrent_data is None or self._download_active:
             return
@@ -235,7 +237,7 @@ class StatsWidget(Static):
         self._progress = ProgressTracker(piece_count, piece_length, total_length, torrent_name)
 
         # Switch to live-progress view
-        self._show_live_stats_view(torrent_name, total_length, piece_count, piece_length)
+        await self._show_live_stats_view(torrent_name, total_length, piece_count, piece_length)
 
         # Fire app-level message
         self.post_message(DownloadStarted(torrent_name))
@@ -243,9 +245,9 @@ class StatsWidget(Static):
         # Launch the download worker
         self._run_download(storage, pieces_hash, piece_count, piece_length, total_length)
 
-    def _show_live_stats_view(self, name: str, total_length: int, piece_count: int, piece_length: int) -> None:
+    async def _show_live_stats_view(self, name: str, total_length: int, piece_count: int, piece_length: int) -> None:
         """Replace the stats panel content with live download stats."""
-        self._clear_all()
+        await self._clear_all()
 
         # Build initial "connecting" view in the same compact format
         bar_w = 30
@@ -275,13 +277,13 @@ class StatsWidget(Static):
         scroll = VerticalScroll(id="live-stats-scroll")
         scroll.styles.width = "100%"
         scroll.styles.height = "1fr"
-        self.mount(scroll)
+        await self.mount(scroll)
 
         live = Static(markup, id="live-stats")
         live.styles.width = "100%"
         live.styles.height = "auto"
         live.styles.padding = (1, 0)
-        scroll.mount(live)
+        await scroll.mount(live)
 
         # Start the refresh timer (updates every 0.5s)
         self._refresh_timer = self.set_interval(0.5, self._refresh_live_stats)
@@ -594,10 +596,6 @@ class StatsWidget(Static):
 
     # ── Helpers ──────────────────────────────────────────────────────────
 
-    def _clear_all(self) -> None:
+    async def _clear_all(self) -> None:
         """Remove all children from the widget."""
-        for sel in ("#stats-placeholder", "#stats-scroll", "#download-btn", "#live-stats-scroll", "#live-stats"):
-            try:
-                self.query_one(sel).remove()
-            except Exception:
-                pass
+        await self.remove_children()

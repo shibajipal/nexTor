@@ -22,7 +22,7 @@ from scrapers.scrape_fitgirl import (
     download_attachment_to_ram,
     SearchResult,
 )
-from parser import parse_file_info
+from parser import parse_file_info, parse_torrent
 from client import fetch_magnet_metadata
 
 
@@ -31,8 +31,7 @@ from client import fetch_magnet_metadata
 # ───────────────────────────────────────────────────────────────────────────
 
 class TorrentSelected(Message):
-    """Fired when the user double-clicks a search result and
-    the .torrent bytes have been downloaded into RAM."""
+    """Fired when a torrent has been loaded and is ready for the stats panel."""
 
     def __init__(self, torrent_data: dict, title: str) -> None:
         super().__init__()
@@ -146,6 +145,16 @@ class SearchWidget(Static):
         border: tall #4A5A30;
     }
 
+    #browse-torrent {
+        display: none;
+        width: 16;
+        height: 3;
+        margin-left: 1;
+        background: #2E3A1F;
+        color: #A0A880;
+        border: tall #4A5A30;
+    }
+
     #results-area {
         height: 1fr;
         width: 100%;
@@ -196,6 +205,7 @@ class SearchWidget(Static):
                 placeholder="Search for a video game or a movie ...",
                 id="search-input",
             )
+            yield Button("Browse...", id="browse-torrent")
 
         with VerticalScroll(id="results-area"):
             pass   # results injected dynamically
@@ -217,23 +227,16 @@ class SearchWidget(Static):
                 btn.add_class("tab-inactive")
 
         inp = self.query_one("#search-input", Input)
+        browse_button = self.query_one("#browse-torrent", Button)
         placeholders = {
             "search": "Search for a video game or a movie ...",
-            "file": "Browse is not wired yet — coming soon!",
+            "file": "Enter the path to a .torrent file ...",
             "magnet": "Paste magnet link here ...",
         }
         inp.value = ""
         inp.placeholder = placeholders[tab]
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        mapping = {
-            "tab-search": "search",
-            "tab-file": "file",
-            "tab-magnet": "magnet",
-        }
-        tab = mapping.get(event.button.id)
-        if tab:
-            self._set_tab(tab)
+        browse_button.display = tab == "file"
+        inp.focus()
 
     # ── Input submitted ───────────────────────────────────────────────────
 
@@ -246,6 +249,60 @@ class SearchWidget(Static):
             magnet_link = event.value.strip()
             if magnet_link:
                 self._run_magnet_metadata(magnet_link)
+        elif self._current_tab == "file":
+            torrent_path = event.value.strip().strip("\"")
+            if torrent_path:
+                self._run_torrent_file(torrent_path)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "browse-torrent":
+            from .dir_picker import TorrentFilePickerScreen
+
+            self.app.push_screen(TorrentFilePickerScreen(), callback=self._on_torrent_file_chosen)
+            return
+
+        mapping = {
+            "tab-search": "search",
+            "tab-file": "file",
+            "tab-magnet": "magnet",
+        }
+        tab = mapping.get(event.button.id)
+        if tab:
+            self._set_tab(tab)
+
+    def _on_torrent_file_chosen(self, torrent_path: str | None) -> None:
+        if torrent_path is None:
+            return
+        self.query_one("#search-input", Input).value = torrent_path
+        self._run_torrent_file(torrent_path)
+
+    @work(thread=True, exclusive=True, group="torrent-file")
+    def _run_torrent_file(self, torrent_path: str) -> None:
+        status = self.query_one("#status-bar", Static)
+        self.app.call_from_thread(status.update, f"Loading torrent file \"{torrent_path}\" ...")
+
+        try:
+            path = Path(torrent_path).expanduser().resolve()
+            if not path.is_file():
+                raise FileNotFoundError(f"No file exists at {path}")
+            if path.suffix.lower() != ".torrent":
+                raise ValueError("Selected file must have a .torrent extension")
+
+            torrent_data = parse_torrent(str(path))
+            if not isinstance(torrent_data, dict) or not isinstance(torrent_data.get(b"info"), dict):
+                raise ValueError("File does not contain valid torrent metadata")
+
+            raw_name = torrent_data[b"info"].get(b"name", b"")
+            title = raw_name.decode("utf-8", "replace") if isinstance(raw_name, bytes) else str(raw_name)
+            title = title or path.name
+        except Exception as exc:
+            self.app.call_from_thread(status.update, f"Torrent file error: {exc}")
+            return
+
+        self.app.call_from_thread(
+            status.update, f"Torrent loaded! Showing stats for \"{title}\"."
+        )
+        self.app.call_from_thread(self.post_message, TorrentSelected(torrent_data, title))
 
     # ── Search (runs in a worker thread) ──────────────────────────────────
 

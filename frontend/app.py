@@ -55,10 +55,10 @@ class NexTorApp(App):
 
     # ── Wire search → stats ───────────────────────────────────────────────
 
-    def on_torrent_selected(self, event: TorrentSelected) -> None:
-        """When a .torrent is downloaded into RAM, populate the stats panel."""
+    async def on_torrent_selected(self, event: TorrentSelected) -> None:
+        """When a torrent is loaded, populate the stats panel."""
         stats = self.query_one(StatsWidget)
-        stats.show_torrent_info(event.torrent_data, event.title)
+        await stats.show_torrent_info(event.torrent_data, event.title)
 
     # ── Download events ───────────────────────────────────────────────────
 
