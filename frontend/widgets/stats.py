@@ -474,12 +474,17 @@ class StatsWidget(Static):
             conn_executor = ThreadPoolExecutor(max_workers=100, thread_name_prefix="conn")
 
             async def tracker_worker(t):
+                announce_event = 0 if manager.all_peers else 2
                 while not all(p is not None for p in manager.content_pieces):
                     try:
                         left_bytes = max(0, total_length - progress.bytes_downloaded)
                         peers = await loop.run_in_executor(
-                            tracker_executor, lambda: find_peers_auto(t, manager.info_hash, left=left_bytes)
+                            tracker_executor,
+                            lambda: find_peers_auto(
+                                t, manager.info_hash, left=left_bytes, event=announce_event
+                            ),
                         )
+                        announce_event = 0
                         if peers:
                             for p in peers:
                                 if p not in connected_addrs:

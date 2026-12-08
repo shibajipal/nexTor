@@ -96,7 +96,9 @@ def fetch_magnet_metadata(magnet_link):
     tracker_executor = ThreadPoolExecutor(max_workers=min(32, len(trackers)), thread_name_prefix="magnet-tracker")
     peer_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="magnet-peer")
     tracker_futures = {
-        tracker_executor.submit(find_peers_auto, tracker=tracker, info_hash=info_hash, left=10): tracker
+        tracker_executor.submit(
+            find_peers_auto, tracker=tracker, info_hash=info_hash, left=10, event=2
+        ): tracker
         for tracker in trackers
     }
     pending_trackers = set(tracker_futures)
@@ -588,12 +590,17 @@ class DownloadManager:
         conn_executor = ThreadPoolExecutor(max_workers=100, thread_name_prefix="conn")
         
         async def tracker_worker(t):
+            announce_event = 0 if self.all_peers else 2
             while not all(p is not None for p in self.content_pieces):
                 try:
                     left_bytes = max(0, self.total_length - progress.bytes_downloaded)
                     peers = await loop.run_in_executor(
-                        tracker_executor, lambda: find_peers_auto(t, self.info_hash, left=left_bytes)
+                        tracker_executor,
+                        lambda: find_peers_auto(
+                            t, self.info_hash, left=left_bytes, event=announce_event
+                        ),
                     )
+                    announce_event = 0
                     if peers:
                         for p in peers:
                             if p not in connected_addrs:
